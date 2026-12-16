@@ -8,5 +8,5 @@ This is a testbed/development environment for creating a VCV Rack plugin.
 Then restart Rack 2.5.2; the "Container" module appears under "Nest Sandbox".
 
 ## Step 1 prototype
-`Container`: resizable panel (drag the right edge, 6-40 HP, saved in the patch), 4 in / 4 out jacks passed through.
+`Container`: resizable panel (drag right edge, saved), 0-8 inputs (bottom row) and 1-8 outputs (row above) set via right-click, editable labels (right-click), auto-widen to fit jacks.
 Compiles against the Linux 2.5.2 SDK; not yet run in Rack.
