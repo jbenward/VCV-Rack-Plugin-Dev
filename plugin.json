@@ -1,0 +1,21 @@
+{
+  "slug": "NestSandbox",
+  "name": "Nest Sandbox",
+  "version": "2.0.0",
+  "license": "proprietary",
+  "brand": "Sandbox",
+  "author": "Ben",
+  "authorEmail": "",
+  "pluginUrl": "",
+  "authorUrl": "",
+  "sourceUrl": "",
+  "changelogUrl": "",
+  "modules": [
+    {
+      "slug": "Container",
+      "name": "Container",
+      "description": "Prototype macro module: resizable panel, passthrough jacks",
+      "tags": ["Utility"]
+    }
+  ]
+}
