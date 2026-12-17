@@ -1,28 +1,43 @@
-// Container prototype: resizable panel, configurable number of inputs/outputs with editable labels.
+// Container prototype: resizable panel, patch-name box, configurable inputs (top row) and outputs
+// (bottom row) with editable labels, and up to 30 labelled knobs (5 wide x 6 tall).
 // Inputs are passed straight to outputs (same index) for now; the inner rack comes in later steps.
 #include "plugin.hpp"
 
 static const int MAX_IO = 8;
+static const int MAX_KNOBS = 30;
+static const int KNOB_COLS = 5;
 static const int MAX_LABEL_LEN = 8;
+static const int NAME_LINES = 2;
+static const int NAME_LINE_LEN = 18;
 static const float MIN_HP_ABS = 6.f;
 static const float MAX_HP = 40.f;
-static const float CELL_MIN_PX = 32.f;  // minimum horizontal room per jack (auto-width)
-static const float IN_ROW_Y = 335.f;    // centre of the input jack row (very bottom)
-static const float OUT_ROW_Y = 270.f;   // centre of the output jack row (one row above)
+static const float CELL_MIN_PX = 32.f;  // minimum horizontal room per jack/knob (auto-width)
+static const float EDGE_PAD = 14.f;     // extra padding left/right of the outermost jacks and knobs
+static const float NAME_Y = 8.f;
+static const float NAME_H = 34.f;
+static const float IN_ROW_Y = 72.f;     // input jack row (top)
+static const float KNOB_LABEL_Y0 = 100.f;
+static const float KNOB_Y0 = 120.f;
+static const float KNOB_PITCH = 37.f;
+static const float OUT_ROW_Y = 350.f;   // output jack row (bottom)
 static const float LABEL_H = 14.f;
 static const float JACK_R = 13.f;
 
 struct Container : Module {
-	enum ParamId { PARAMS_LEN };
+	enum ParamId { ENUMS(KNOB, MAX_KNOBS), PARAMS_LEN };
 	enum InputId { ENUMS(IN, MAX_IO), INPUTS_LEN };
 	enum OutputId { ENUMS(OUT, MAX_IO), OUTPUTS_LEN };
 	enum LightId { LIGHTS_LEN };
 
-	float widthHP = 10.f;
+	float widthHP = 11.f;
 	int numIn = 4;
 	int numOut = 4;
+	int numKnobs = 5;
+	std::string patchName = "PATCH 00";
 	std::string inLabels[MAX_IO];
 	std::string outLabels[MAX_IO];
+	std::string knobLabels[MAX_KNOBS];
+	bool knobBipolar[MAX_KNOBS];
 
 	Container() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -32,20 +47,34 @@ struct Container : Module {
 			configInput(IN + i, string::f("Input %d", i + 1));
 			configOutput(OUT + i, string::f("Output %d", i + 1));
 		}
+		for (int i = 0; i < MAX_KNOBS; i++) {
+			knobLabels[i] = string::f("K%d", i + 1);
+			knobBipolar[i] = false;
+			configParam(KNOB + i, 0.f, 1.f, 0.f, string::f("Knob %d", i + 1));
+		}
 	}
 
-	// Smallest panel width (HP) that keeps the jacks from stacking up.
+	// Bipolar knobs go -1..+1 with the detent (default) at centre;
+	// unipolar knobs go 0..1 with the detent fully counter-clockwise.
+	void setKnobBipolar(int i, bool bipolar) {
+		knobBipolar[i] = bipolar;
+		ParamQuantity* pq = paramQuantities[KNOB + i];
+		pq->minValue = bipolar ? -1.f : 0.f;
+		pq->maxValue = 1.f;
+		pq->defaultValue = 0.f;
+		params[KNOB + i].setValue(clamp(params[KNOB + i].getValue(), pq->minValue, pq->maxValue));
+	}
+
+	// Smallest panel width (HP) that keeps the jacks and knobs from stacking up.
 	float minHP() const {
 		int n = std::max(numIn, numOut);
-		float hp = std::ceil(n * CELL_MIN_PX / RACK_GRID_WIDTH);
+		n = std::max(n, std::min(numKnobs, KNOB_COLS));
+		float px = n * CELL_MIN_PX + 2.f * EDGE_PAD;
+		float hp = std::ceil(px / RACK_GRID_WIDTH);
 		return clamp(std::max(hp, MIN_HP_ABS), MIN_HP_ABS, MAX_HP);
 	}
 
-	void setCounts(int in, int out) {
-		numIn = clamp(in, 0, MAX_IO);
-		numOut = clamp(out, 1, MAX_IO);
-		widthHP = std::max(widthHP, minHP());  // auto-widen
-	}
+	void autoWiden() { widthHP = std::max(widthHP, minHP()); }
 
 	void process(const ProcessArgs& args) override {
 		for (int i = 0; i < MAX_IO; i++) {
@@ -65,6 +94,8 @@ struct Container : Module {
 		json_object_set_new(rootJ, "widthHP", json_real(widthHP));
 		json_object_set_new(rootJ, "numIn", json_integer(numIn));
 		json_object_set_new(rootJ, "numOut", json_integer(numOut));
+		json_object_set_new(rootJ, "numKnobs", json_integer(numKnobs));
+		json_object_set_new(rootJ, "patchName", json_string(patchName.c_str()));
 		json_t* inJ = json_array();
 		json_t* outJ = json_array();
 		for (int i = 0; i < MAX_IO; i++) {
@@ -73,6 +104,14 @@ struct Container : Module {
 		}
 		json_object_set_new(rootJ, "inLabels", inJ);
 		json_object_set_new(rootJ, "outLabels", outJ);
+		json_t* kJ = json_array();
+		json_t* kbJ = json_array();
+		for (int i = 0; i < MAX_KNOBS; i++) {
+			json_array_append_new(kJ, json_string(knobLabels[i].c_str()));
+			json_array_append_new(kbJ, json_boolean(knobBipolar[i]));
+		}
+		json_object_set_new(rootJ, "knobLabels", kJ);
+		json_object_set_new(rootJ, "knobBipolar", kbJ);
 		return rootJ;
 	}
 
@@ -82,13 +121,25 @@ struct Container : Module {
 			numIn = clamp((int) json_integer_value(j), 0, MAX_IO);
 		if ((j = json_object_get(rootJ, "numOut")))
 			numOut = clamp((int) json_integer_value(j), 1, MAX_IO);
+		if ((j = json_object_get(rootJ, "numKnobs")))
+			numKnobs = clamp((int) json_integer_value(j), 0, MAX_KNOBS);
+		if ((j = json_object_get(rootJ, "patchName")) && json_is_string(j))
+			patchName = json_string_value(j);
+		json_t* a = json_object_get(rootJ, "inLabels");
+		json_t* b = json_object_get(rootJ, "outLabels");
 		for (int i = 0; i < MAX_IO; i++) {
-			json_t* a = json_object_get(rootJ, "inLabels");
 			if (a && json_is_string(json_array_get(a, i)))
 				inLabels[i] = json_string_value(json_array_get(a, i));
-			json_t* b = json_object_get(rootJ, "outLabels");
 			if (b && json_is_string(json_array_get(b, i)))
 				outLabels[i] = json_string_value(json_array_get(b, i));
+		}
+		json_t* k = json_object_get(rootJ, "knobLabels");
+		json_t* kb = json_object_get(rootJ, "knobBipolar");
+		for (int i = 0; i < MAX_KNOBS; i++) {
+			if (k && json_is_string(json_array_get(k, i)))
+				knobLabels[i] = json_string_value(json_array_get(k, i));
+			if (kb && json_is_boolean(json_array_get(kb, i)))
+				setKnobBipolar(i, json_is_true(json_array_get(kb, i)));
 		}
 		if ((j = json_object_get(rootJ, "widthHP")))
 			widthHP = clamp((float) json_number_value(j), minHP(), MAX_HP);
@@ -125,7 +176,7 @@ struct ResizeHandle : OpaqueWidget {
 	}
 };
 
-// Text field shown inside the context menu for editing one jack label.
+// Single-line text field for editing one jack/knob label (context menu).
 struct LabelField : ui::TextField {
 	std::string* target;
 	LabelField(std::string* t) : target(t) {
@@ -139,20 +190,70 @@ struct LabelField : ui::TextField {
 	}
 };
 
+// Patch-name box across the top: 2 lines of up to 18 characters. Click to edit.
+struct PatchNameField : app::LedDisplayTextField {
+	Container* module = nullptr;
+
+	PatchNameField() {
+		multiline = true;
+		color = nvgRGB(0xff, 0xd0, 0x50);
+		bgColor = nvgRGB(0x10, 0x10, 0x10);
+		textOffset = Vec(4.f, 2.f);
+	}
+
+	void step() override {
+		TextField::step();
+		if (module && APP->event->selectedWidget != this && text != module->patchName)
+			setText(module->patchName);
+	}
+
+	void onChange(const ChangeEvent& e) override {
+		// Enforce 2 lines x 18 characters.
+		std::vector<std::string> lines = string::split(text, "\n");
+		std::string out;
+		for (size_t i = 0; i < lines.size() && i < (size_t) NAME_LINES; i++) {
+			std::string l = lines[i];
+			if (l.size() > (size_t) NAME_LINE_LEN)
+				l.resize(NAME_LINE_LEN);
+			if (i > 0)
+				out += "\n";
+			out += l;
+		}
+		if (out != text) {
+			text = out;
+			cursor = selection = (int) text.size();
+		}
+		if (module)
+			module->patchName = text;
+	}
+};
+
 struct ContainerWidget : ModuleWidget {
 	PortWidget* ins[MAX_IO];
 	PortWidget* outs[MAX_IO];
+	ParamWidget* knobs[MAX_KNOBS];
 	ResizeHandle* handle;
+	PatchNameField* nameField;
+	int lastSig = -1;
 
 	ContainerWidget(Container* module) {
 		setModule(module);
-		box.size = Vec(10.f * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
+		box.size = Vec(11.f * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
 		for (int i = 0; i < MAX_IO; i++) {
 			ins[i] = createInputCentered<PJ301MPort>(Vec(), module, Container::IN + i);
 			outs[i] = createOutputCentered<PJ301MPort>(Vec(), module, Container::OUT + i);
 			addInput(ins[i]);
 			addOutput(outs[i]);
 		}
+		for (int i = 0; i < MAX_KNOBS; i++) {
+			knobs[i] = createParamCentered<RoundSmallBlackKnob>(Vec(), module, Container::KNOB + i);
+			addParam(knobs[i]);
+		}
+		nameField = new PatchNameField;
+		nameField->module = module;
+		nameField->setText(module ? module->patchName : "PATCH 00");
+		addChild(nameField);
+
 		handle = new ResizeHandle;
 		handle->module = module;
 		handle->mw = this;
@@ -160,22 +261,52 @@ struct ContainerWidget : ModuleWidget {
 		layout();
 	}
 
-	int numIn() {
-		Container* m = dynamic_cast<Container*>(module);
-		return m ? m->numIn : 4;
+	Container* mod() { return dynamic_cast<Container*>(module); }
+	int numIn() { Container* m = mod(); return m ? m->numIn : 4; }
+	int numOut() { Container* m = mod(); return m ? m->numOut : 4; }
+	int numKnobs() { Container* m = mod(); return m ? m->numKnobs : 5; }
+
+	// Jacks share one column grid of max(nIn, nOut) slots so the rows stay aligned.
+	// Equal parity: smaller row is centred. Different parity: smaller inputs shift one slot
+	// right, smaller outputs shift one slot left (i.e. the half slot is rounded away/toward).
+	float slotX(int slot, int slots) {
+		float usable = box.size.x - 2.f * EDGE_PAD;
+		return EDGE_PAD + usable * (slot + 0.5f) / slots;
 	}
-	int numOut() {
-		Container* m = dynamic_cast<Container*>(module);
-		return m ? m->numOut : 4;
+	int inOffset(int nIn, int nOut) {
+		int n = std::max(nIn, nOut);
+		return (n - nIn + 1) / 2;  // rounds up: shifts right when parity differs
+	}
+	int outOffset(int nIn, int nOut) {
+		int n = std::max(nIn, nOut);
+		return (n - nOut) / 2;     // rounds down: shifts left when parity differs
+	}
+	float inX(int i) {
+		int nIn = numIn(), nOut = numOut();
+		return slotX(i + inOffset(nIn, nOut), std::max(nIn, nOut));
+	}
+	float outX(int i) {
+		int nIn = numIn(), nOut = numOut();
+		return slotX(i + outOffset(nIn, nOut), std::max(nIn, nOut));
 	}
 
-	// Jacks are spread evenly across the width, each row centred.
-	static float jackX(int i, int n, float width) {
-		return width * (i + 0.5f) / n;
+	// Knobs: 5 columns max, row-major; a partial last row is centred.
+	Vec knobPos(int i, bool label) {
+		int n = numKnobs();
+		int cols = std::min(n, KNOB_COLS);
+		int row = i / KNOB_COLS, col = i % KNOB_COLS;
+		int inRow = std::min(KNOB_COLS, n - row * KNOB_COLS);
+		float slot = col + (cols - inRow) / 2.f;
+		float x = slotX(0, 1);  // placeholder to keep EDGE_PAD in one place
+		(void) x;
+		float usable = box.size.x - 2.f * EDGE_PAD;
+		float px = EDGE_PAD + usable * (slot + 0.5f) / std::max(cols, 1);
+		float y = (label ? KNOB_LABEL_Y0 : KNOB_Y0) + row * KNOB_PITCH;
+		return Vec(px, y);
 	}
 
 	void layout() {
-		int nIn = numIn(), nOut = numOut();
+		int nIn = numIn(), nOut = numOut(), nK = numKnobs();
 		for (int i = 0; i < MAX_IO; i++) {
 			bool showIn = i < nIn, showOut = i < nOut;
 			if (!showIn && ins[i]->isVisible())
@@ -185,17 +316,26 @@ struct ContainerWidget : ModuleWidget {
 			ins[i]->setVisible(showIn);
 			outs[i]->setVisible(showOut);
 			if (showIn)
-				ins[i]->box.pos = Vec(jackX(i, nIn, box.size.x), IN_ROW_Y).minus(ins[i]->box.size.div(2.f));
+				ins[i]->box.pos = Vec(inX(i), IN_ROW_Y).minus(ins[i]->box.size.div(2.f));
 			if (showOut)
-				outs[i]->box.pos = Vec(jackX(i, nOut, box.size.x), OUT_ROW_Y).minus(outs[i]->box.size.div(2.f));
+				outs[i]->box.pos = Vec(outX(i), OUT_ROW_Y).minus(outs[i]->box.size.div(2.f));
 		}
+		for (int i = 0; i < MAX_KNOBS; i++) {
+			knobs[i]->setVisible(i < nK);
+			if (i < nK)
+				knobs[i]->box.pos = knobPos(i, false).minus(knobs[i]->box.size.div(2.f));
+		}
+		nameField->box.pos = Vec(6.f, NAME_Y);
+		nameField->box.size = Vec(box.size.x - 12.f, NAME_H);
 		handle->box.pos = Vec(box.size.x - handle->box.size.x, 0.f);
 	}
 
 	void step() override {
-		Container* m = dynamic_cast<Container*>(module);
-		float targetW = (m ? m->widthHP : 10.f) * RACK_GRID_WIDTH;
-		int sig = numIn() * 100 + numOut();
+		Container* m = mod();
+		float targetW = (m ? m->widthHP : 11.f) * RACK_GRID_WIDTH;
+		int sig = numIn() * 10000 + numOut() * 100 + numKnobs();
+		if (m && m->widthHP < m->minHP())
+			m->autoWiden();
 		if (box.size.x != targetW || sig != lastSig) {
 			box.size.x = targetW;
 			lastSig = sig;
@@ -203,14 +343,13 @@ struct ContainerWidget : ModuleWidget {
 		}
 		ModuleWidget::step();
 	}
-	int lastSig = -1;
 
-	void drawLabel(NVGcontext* vg, const std::string& s, float cx, float cy, NVGcolor col) {
+	void drawLabel(NVGcontext* vg, const std::string& s, float cx, float cy, NVGcolor col, float size = 11.f) {
 		std::shared_ptr<Font> font = APP->window->loadFont(asset::system("res/fonts/ShareTechMono-Regular.ttf"));
 		if (!font)
 			return;
 		nvgFontFaceId(vg, font->handle);
-		nvgFontSize(vg, 11.f);
+		nvgFontSize(vg, size);
 		nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 		nvgFillColor(vg, col);
 		nvgText(vg, cx, cy, s.c_str(), NULL);
@@ -223,30 +362,35 @@ struct ContainerWidget : ModuleWidget {
 		nvgFillColor(vg, nvgRGB(0xc8, 0xc8, 0xc8));
 		nvgFill(vg);
 
-		Container* m = dynamic_cast<Container*>(module);
-		int nIn = numIn(), nOut = numOut();
-		float cellOut = box.size.x / nOut;
-		float cellIn = nIn > 0 ? box.size.x / nIn : 0.f;
-		float halfOut = std::min(cellOut, 44.f) / 2.f;
+		Container* m = mod();
+		int nIn = numIn(), nOut = numOut(), nK = numKnobs();
+		float cell = (box.size.x - 2.f * EDGE_PAD) / std::max(std::max(nIn, nOut), 1);
+		float halfOut = std::min(cell, 44.f) / 2.f;
+
+		for (int i = 0; i < nIn; i++)
+			drawLabel(vg, m ? m->inLabels[i] : string::f("IN%d", i + 1), inX(i),
+				IN_ROW_Y - JACK_R - LABEL_H / 2.f, nvgRGB(0, 0, 0));
+
 		for (int i = 0; i < nOut; i++) {
-			float x = jackX(i, nOut, box.size.x);
+			float x = outX(i);
 			// Black square around label + jack, white label text.
 			nvgBeginPath(vg);
 			nvgRect(vg, x - halfOut + 1.f, OUT_ROW_Y - JACK_R - LABEL_H - 2.f, 2.f * halfOut - 2.f, JACK_R * 2.f + LABEL_H + 6.f);
 			nvgFillColor(vg, nvgRGB(0, 0, 0));
 			nvgFill(vg);
-			drawLabel(vg, m ? m->outLabels[i] : string::f("OUT%d", i + 1), x, OUT_ROW_Y - JACK_R - LABEL_H / 2.f, nvgRGB(255, 255, 255));
+			drawLabel(vg, m ? m->outLabels[i] : string::f("OUT%d", i + 1), x,
+				OUT_ROW_Y - JACK_R - LABEL_H / 2.f, nvgRGB(255, 255, 255));
 		}
-		(void) cellIn;
-		for (int i = 0; i < nIn; i++) {
-			float x = jackX(i, nIn, box.size.x);
-			drawLabel(vg, m ? m->inLabels[i] : string::f("IN%d", i + 1), x, IN_ROW_Y - JACK_R - LABEL_H / 2.f, nvgRGB(0, 0, 0));
+
+		for (int i = 0; i < nK; i++) {
+			Vec p = knobPos(i, true);
+			drawLabel(vg, m ? m->knobLabels[i] : string::f("K%d", i + 1), p.x, p.y, nvgRGB(0, 0, 0), 10.f);
 		}
 		ModuleWidget::draw(args);
 	}
 
 	void appendContextMenu(Menu* menu) override {
-		Container* m = dynamic_cast<Container*>(module);
+		Container* m = mod();
 		if (!m)
 			return;
 		menu->addChild(new MenuSeparator);
@@ -255,13 +399,19 @@ struct ContainerWidget : ModuleWidget {
 			for (int n = 0; n <= MAX_IO; n++)
 				sub->addChild(createCheckMenuItem(string::f("%d", n), "",
 					[=]() { return m->numIn == n; },
-					[=]() { m->setCounts(n, m->numOut); }));
+					[=]() { m->numIn = n; m->autoWiden(); }));
 		}));
 		menu->addChild(createSubmenuItem("Outputs", string::f("%d", m->numOut), [=](Menu* sub) {
 			for (int n = 1; n <= MAX_IO; n++)
 				sub->addChild(createCheckMenuItem(string::f("%d", n), "",
 					[=]() { return m->numOut == n; },
-					[=]() { m->setCounts(m->numIn, n); }));
+					[=]() { m->numOut = n; m->autoWiden(); }));
+		}));
+		menu->addChild(createSubmenuItem("Knobs", string::f("%d", m->numKnobs), [=](Menu* sub) {
+			for (int n = 0; n <= MAX_KNOBS; n++)
+				sub->addChild(createCheckMenuItem(string::f("%d", n), "",
+					[=]() { return m->numKnobs == n; },
+					[=]() { m->numKnobs = n; m->autoWiden(); }));
 		}));
 		menu->addChild(createSubmenuItem("Input labels", "", [=](Menu* sub) {
 			for (int i = 0; i < m->numIn; i++) {
@@ -273,6 +423,17 @@ struct ContainerWidget : ModuleWidget {
 			for (int i = 0; i < m->numOut; i++) {
 				sub->addChild(createMenuLabel(string::f("Output %d", i + 1)));
 				sub->addChild(new LabelField(&m->outLabels[i]));
+			}
+		}));
+		menu->addChild(createSubmenuItem("Knob settings", "", [=](Menu* sub) {
+			for (int i = 0; i < m->numKnobs; i++) {
+				sub->addChild(createSubmenuItem(string::f("Knob %d", i + 1), m->knobLabels[i], [=](Menu* ksub) {
+					ksub->addChild(createCheckMenuItem("Bipolar (centre detent, -1..+1)", "",
+						[=]() { return m->knobBipolar[i]; },
+						[=]() { m->setKnobBipolar(i, !m->knobBipolar[i]); }));
+					ksub->addChild(createMenuLabel("Label"));
+					ksub->addChild(new LabelField(&m->knobLabels[i]));
+				}));
 			}
 		}));
 	}
