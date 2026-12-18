@@ -15,7 +15,25 @@
       "slug": "Container",
       "name": "Container",
       "description": "Prototype macro module: resizable panel, passthrough jacks",
-      "tags": ["Utility"]
+      "tags": [
+        "Utility"
+      ]
+    },
+    {
+      "slug": "Bridge",
+      "name": "Bridge (internal)",
+      "description": "Internal hidden helper for Container",
+      "tags": [
+        "Utility"
+      ]
+    },
+    {
+      "slug": "InnerGain",
+      "name": "Inner Gain (internal)",
+      "description": "Internal hidden test module for Container",
+      "tags": [
+        "Utility"
+      ]
     }
   ]
 }

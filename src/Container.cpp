@@ -38,6 +38,117 @@ struct Container : Module {
 	std::string knobLabels[MAX_KNOBS];
 	bool knobBipolar[MAX_KNOBS];
 
+	// ---- Inner (hidden) modules living in the main engine ----
+	enum InnerType { INNER_NONE, INNER_GAIN, INNER_FUND_VCO, INNER_LEN };
+	int innerType = INNER_NONE;       // what the user selected (saved)
+	int builtType = INNER_NONE;       // what is currently built in the engine
+	json_t* innerStateJ = nullptr;    // saved inner module state, applied on build
+	std::atomic<bool> ready{false};   // inner modules + cables exist; safe for process()
+	int64_t bridgeId = -1, innerId = -1;
+	std::vector<int64_t> cableIds;
+	Module* bridge = nullptr;
+	Module* inner = nullptr;
+	std::vector<int> mappedParams;    // inner param index for knob k
+	int innerIns = 0, innerOuts = 0;
+	std::string innerInfo;            // human readable mapping, shown in the context menu
+
+	~Container() {
+		destroyInner();
+		if (innerStateJ)
+			json_decref(innerStateJ);
+	}
+
+	// Remove inner modules and cables from the engine (UI thread). Safe if the engine already dropped them.
+	void destroyInner() {
+		ready = false;
+		if (!APP || !APP->engine)
+			return;
+		for (int64_t id : cableIds) {
+			engine::Cable* c = APP->engine->getCable(id);
+			if (c) {
+				APP->engine->removeCable(c);
+				delete c;
+			}
+		}
+		cableIds.clear();
+		for (int64_t* idp : {&innerId, &bridgeId}) {
+			if (*idp >= 0) {
+				Module* m = APP->engine->getModule(*idp);
+				if (m) {
+					APP->engine->removeModule(m);
+					delete m;
+				}
+				*idp = -1;
+			}
+		}
+		bridge = inner = nullptr;
+		builtType = INNER_NONE;
+		mappedParams.clear();
+		innerIns = innerOuts = 0;
+		innerInfo.clear();
+	}
+
+	// Build the inner modules for innerType (UI thread, after this module is in the engine).
+	void buildInner() {
+		destroyInner();
+		if (innerType == INNER_NONE)
+			return;
+		Model* im = nullptr;
+		if (innerType == INNER_GAIN)
+			im = modelInnerGain;
+		else if (innerType == INNER_FUND_VCO)
+			im = plugin::getModel("Fundamental", "VCO");
+		if (!im) {
+			WARN("Container %lld: inner model not available (is Fundamental installed?)", (long long) id);
+			innerInfo = "Inner module not available";
+			builtType = innerType;
+			return;
+		}
+		Module* b = modelBridge->createModule();
+		Module* m = im->createModule();
+		if (innerStateJ)
+			m->fromJson(innerStateJ);
+		APP->engine->addModule(b);
+		APP->engine->addModule(m);
+		bridgeId = b->id;
+		innerId = m->id;
+
+		innerIns = std::min((int) m->inputs.size(), std::min(MAX_IO, BRIDGE_PORTS));
+		innerOuts = std::min((int) m->outputs.size(), std::min(MAX_IO, BRIDGE_PORTS));
+		innerInfo = im->plugin->slug + " / " + im->slug + "\n";
+		for (int i = 0; i < innerIns; i++) {
+			engine::Cable* c = new engine::Cable;
+			c->outputModule = b; c->outputId = i;
+			c->inputModule = m; c->inputId = i;
+			APP->engine->addCable(c);
+			cableIds.push_back(c->id);
+			innerInfo += string::f("In %d -> %s\n", i + 1, m->inputInfos[i] ? m->inputInfos[i]->name.c_str() : "?");
+		}
+		for (int j = 0; j < innerOuts; j++) {
+			engine::Cable* c = new engine::Cable;
+			c->outputModule = m; c->outputId = j;
+			c->inputModule = b; c->inputId = j;
+			APP->engine->addCable(c);
+			cableIds.push_back(c->id);
+			innerInfo += string::f("Out %d <- %s\n", j + 1, m->outputInfos[j] ? m->outputInfos[j]->name.c_str() : "?");
+		}
+		mappedParams.clear();
+		for (int p = 0; p < (int) m->params.size() && (int) mappedParams.size() < MAX_KNOBS; p++) {
+			ParamQuantity* pq = m->paramQuantities[p];
+			if (!pq || pq->snapEnabled)
+				continue;
+			innerInfo += string::f("Knob %d -> %s\n", (int) mappedParams.size() + 1, pq->name.c_str());
+			mappedParams.push_back(p);
+		}
+		bridge = b;
+		inner = m;
+		builtType = innerType;
+		INFO("Container %lld: built inner %s (%d in, %d out, %d knobs); engine modules = %d",
+			(long long) id, im->slug.c_str(), innerIns, innerOuts, (int) mappedParams.size(),
+			(int) APP->engine->getNumModules());
+		ready = true;
+	}
+
 	Container() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		for (int i = 0; i < MAX_IO; i++) {
@@ -76,6 +187,40 @@ struct Container : Module {
 	void autoWiden() { widthHP = std::max(widthHP, minHP()); }
 
 	void process(const ProcessArgs& args) override {
+		if (ready) {
+			// Panel inputs -> bridge outputs -> (engine cables) -> inner inputs
+			for (int i = 0; i < innerIns; i++) {
+				if (i < numIn) {
+					int ch = inputs[IN + i].getChannels();
+					bridge->outputs[i].setChannels(ch);
+					for (int c = 0; c < ch; c++)
+						bridge->outputs[i].setVoltage(inputs[IN + i].getVoltage(c), c);
+				}
+				else {
+					bridge->outputs[i].setChannels(0);
+				}
+			}
+			// Knobs -> inner params, scaled to each inner param's own range
+			for (int k = 0; k < numKnobs && k < (int) mappedParams.size(); k++) {
+				ParamQuantity* pq = inner->paramQuantities[mappedParams[k]];
+				float v = params[KNOB + k].getValue();
+				float t = knobBipolar[k] ? (v + 1.f) * 0.5f : v;
+				inner->params[mappedParams[k]].setValue(pq->getMinValue() + t * (pq->getMaxValue() - pq->getMinValue()));
+			}
+			// inner outputs -> (engine cables) -> bridge inputs -> panel outputs
+			for (int i = 0; i < MAX_IO; i++) {
+				if (i >= numOut || i >= innerOuts) {
+					outputs[OUT + i].setChannels(0);
+					continue;
+				}
+				int ch = bridge->inputs[i].getChannels();
+				outputs[OUT + i].setChannels(ch);
+				for (int c = 0; c < ch; c++)
+					outputs[OUT + i].setVoltage(bridge->inputs[i].getVoltage(c), c);
+			}
+			return;
+		}
+		// No inner module: plain passthrough.
 		for (int i = 0; i < MAX_IO; i++) {
 			if (i >= numOut) {
 				outputs[OUT + i].setChannels(0);
@@ -95,6 +240,11 @@ struct Container : Module {
 		json_object_set_new(rootJ, "numOut", json_integer(numOut));
 		json_object_set_new(rootJ, "numKnobs", json_integer(numKnobs));
 		json_object_set_new(rootJ, "patchName", json_string(patchName.c_str()));
+		json_object_set_new(rootJ, "innerType", json_integer(innerType));
+		if (ready && inner)
+			json_object_set_new(rootJ, "innerState", inner->toJson());
+		else if (innerStateJ)
+			json_object_set_new(rootJ, "innerState", json_incref(innerStateJ));
 		json_t* inJ = json_array();
 		json_t* outJ = json_array();
 		for (int i = 0; i < MAX_IO; i++) {
@@ -124,6 +274,13 @@ struct Container : Module {
 			numKnobs = clamp((int) json_integer_value(j), 0, MAX_KNOBS);
 		if ((j = json_object_get(rootJ, "patchName")) && json_is_string(j))
 			patchName = json_string_value(j);
+		if ((j = json_object_get(rootJ, "innerType")))
+			innerType = clamp((int) json_integer_value(j), 0, (int) INNER_LEN - 1);
+		if ((j = json_object_get(rootJ, "innerState"))) {
+			if (innerStateJ)
+				json_decref(innerStateJ);
+			innerStateJ = json_incref(j);
+		}
 		json_t* a = json_object_get(rootJ, "inLabels");
 		json_t* b = json_object_get(rootJ, "outLabels");
 		for (int i = 0; i < MAX_IO; i++) {
@@ -352,6 +509,8 @@ struct ContainerWidget : ModuleWidget {
 
 	void step() override {
 		Container* m = mod();
+		if (m && m->id >= 0 && m->builtType != m->innerType)
+			m->buildInner();
 		float targetW = (m ? m->widthHP : 11.f) * RACK_GRID_WIDTH;
 		int sig = numIn() * 10000 + numOut() * 100 + numKnobs();
 		if (m && m->widthHP < m->minHP())
@@ -432,6 +591,22 @@ struct ContainerWidget : ModuleWidget {
 				sub->addChild(createCheckMenuItem(string::f("%d", n), "",
 					[=]() { return m->numKnobs == n; },
 					[=]() { m->numKnobs = n; m->autoWiden(); }));
+		}));
+		static const char* innerNames[] = {"None (passthrough)", "Test gain (built-in)", "Fundamental VCO (experimental)"};
+		menu->addChild(createSubmenuItem("Inner module", innerNames[m->innerType], [=](Menu* sub) {
+			for (int t = 0; t < Container::INNER_LEN; t++)
+				sub->addChild(createCheckMenuItem(innerNames[t], "",
+					[=]() { return m->innerType == t; },
+					[=]() {
+						if (m->innerStateJ) { json_decref(m->innerStateJ); m->innerStateJ = nullptr; }
+						m->innerType = t;
+					}));
+			if (!m->innerInfo.empty()) {
+				sub->addChild(new MenuSeparator);
+				for (const std::string& line : string::split(m->innerInfo, "\n"))
+					if (!line.empty())
+						sub->addChild(createMenuLabel(line));
+			}
 		}));
 		menu->addChild(createSubmenuItem("Input labels", "", [=](Menu* sub) {
 			for (int i = 0; i < m->numIn; i++) {
