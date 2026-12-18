@@ -1,5 +1,4 @@
-// Container prototype: resizable panel, patch-name box, configurable inputs (top row) and outputs
-// (bottom row) with editable labels, and up to 30 labelled knobs (5 wide x 6 tall).
+// Container prototype: resizable panel, patch-name box, configurable inputs and outputs with editable labels, and up to 30 labelled knobs (5 wide x 6 tall).
 // Inputs are passed straight to outputs (same index) for now; the inner rack comes in later steps.
 #include "plugin.hpp"
 
@@ -15,10 +14,10 @@ static const float CELL_MIN_PX = 32.f;  // minimum horizontal room per jack/knob
 static const float EDGE_PAD = 14.f;     // extra padding left/right of the outermost jacks and knobs
 static const float NAME_Y = 8.f;
 static const float NAME_H = 34.f;
-static const float IN_ROW_Y = 72.f;     // input jack row (top)
-static const float KNOB_LABEL_Y0 = 100.f;
-static const float KNOB_Y0 = 120.f;
-static const float KNOB_PITCH = 37.f;
+static const float IN_ROW_Y = 300.f;    // input jack row (below the knobs, above the outputs)
+static const float KNOB_LABEL_Y0 = 54.f;
+static const float KNOB_Y0 = 74.f;
+static const float KNOB_PITCH = 36.f;
 static const float OUT_ROW_Y = 350.f;   // output jack row (bottom)
 static const float LABEL_H = 14.f;
 static const float JACK_R = 13.f;
@@ -196,9 +195,30 @@ struct PatchNameField : app::LedDisplayTextField {
 
 	PatchNameField() {
 		multiline = true;
-		color = nvgRGB(0xff, 0xd0, 0x50);
-		bgColor = nvgRGB(0x10, 0x10, 0x10);
+		color = nvgRGB(0, 0, 0);
+		bgColor = nvgRGB(0xea, 0xea, 0xea);
 		textOffset = Vec(4.f, 2.f);
+	}
+
+	// When not editing, show the name black and centred; while editing use the normal text field.
+	void drawLayer(const DrawArgs& args, int layer) override {
+		if (layer != 1)
+			return;
+		if (APP->event->selectedWidget == this) {
+			LedDisplayTextField::drawLayer(args, layer);
+			return;
+		}
+		std::shared_ptr<Font> font = APP->window->loadFont(asset::system(fontPath.empty() ? "res/fonts/ShareTechMono-Regular.ttf" : fontPath));
+		if (!font)
+			return;
+		nvgFontFaceId(args.vg, font->handle);
+		nvgFontSize(args.vg, 12.f);
+		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+		nvgFillColor(args.vg, nvgRGB(0, 0, 0));
+		std::vector<std::string> lines = string::split(text, "\n");
+		float lh = box.size.y / NAME_LINES;
+		for (size_t i = 0; i < lines.size() && i < (size_t) NAME_LINES; i++)
+			nvgText(args.vg, box.size.x / 2.f, lh * (i + 0.5f), lines[i].c_str(), NULL);
 	}
 
 	void step() override {
