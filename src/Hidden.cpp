@@ -1,6 +1,6 @@
 // Hidden helper modules that live inside the main engine on behalf of a Container.
 // They are never shown in the module browser (Model::hidden) and are never given a widget.
-#include "plugin.hpp"
+#include "NestSandbox.hpp"
 
 // Carries signals between a Container's panel jacks and the inner modules.
 // Container writes bridge outputs (-> inner inputs) and reads bridge inputs (<- inner outputs).

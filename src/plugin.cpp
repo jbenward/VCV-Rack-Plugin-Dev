@@ -1,4 +1,4 @@
-#include "plugin.hpp"
+#include "NestSandbox.hpp"
 
 Plugin* pluginInstance;
 
