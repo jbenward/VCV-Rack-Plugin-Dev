@@ -1,6 +1,7 @@
 // Container prototype: resizable panel, patch-name box, configurable inputs and outputs with editable labels, and up to 30 labelled knobs (5 wide x 6 tall).
 // Inputs are passed straight to outputs (same index) for now; the inner rack comes in later steps.
 #include "NestSandbox.hpp"
+#include <plugin.hpp>  // explicit: declares plugin::getPlugin()
 
 static const int MAX_IO = 8;
 static const int MAX_KNOBS = 30;
