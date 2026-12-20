@@ -96,8 +96,10 @@ struct Container : Module {
 		Model* im = nullptr;
 		if (innerType == INNER_GAIN)
 			im = modelInnerGain;
-		else if (innerType == INNER_FUND_VCO)
-			im = plugin::getModel("Fundamental", "VCO");
+		else if (innerType == INNER_FUND_VCO) {
+			plugin::Plugin* fp = plugin::getPlugin("Fundamental");
+			im = fp ? fp->getModel("VCO") : nullptr;
+		}
 		if (!im) {
 			WARN("Container %lld: inner model not available (is Fundamental installed?)", (long long) id);
 			innerInfo = "Inner module not available";
