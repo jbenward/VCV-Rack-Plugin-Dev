@@ -1,6 +1,7 @@
 // Container prototype: resizable panel, patch-name box, configurable inputs and outputs with editable labels, and up to 30 labelled knobs (5 wide x 6 tall).
 // Inputs are passed straight to outputs (same index) for now; the inner rack comes in later steps.
-#include "plugin.hpp"
+#include "NestSandbox.hpp"
+#include <plugin.hpp>  // explicit: declares plugin::getPlugin()
 
 static const int MAX_IO = 8;
 static const int MAX_KNOBS = 30;
@@ -12,13 +13,13 @@ static const float MIN_HP_ABS = 6.f;
 static const float MAX_HP = 40.f;
 static const float CELL_MIN_PX = 32.f;  // minimum horizontal room per jack/knob (auto-width)
 static const float EDGE_PAD = 14.f;     // extra padding left/right of the outermost jacks and knobs
-static const float NAME_Y = 8.f;
-static const float NAME_H = 34.f;
-static const float IN_ROW_Y = 300.f;    // input jack row (below the knobs, above the outputs)
-static const float KNOB_LABEL_Y0 = 54.f;
-static const float KNOB_Y0 = 74.f;
-static const float KNOB_PITCH = 36.f;
-static const float OUT_ROW_Y = 350.f;   // output jack row (bottom)
+static const float NAME_Y = 6.f;
+static const float NAME_H = 30.f;
+static const float IN_ROW_Y = 314.f;    // input jack row (below the knobs, above the outputs)
+static const float KNOB_LABEL_Y0 = 42.f;
+static const float KNOB_Y0 = 64.f;
+static const float KNOB_PITCH = 42.f;
+static const float OUT_ROW_Y = 360.f;   // output jack row (bottom)
 static const float LABEL_H = 14.f;
 static const float JACK_R = 13.f;
 
@@ -38,7 +39,152 @@ struct Container : Module {
 	std::string knobLabels[MAX_KNOBS];
 	bool knobBipolar[MAX_KNOBS];
 
+	// ---- Inner (hidden) modules living in the main engine ----
+	enum InnerType { INNER_NONE, INNER_GAIN, INNER_FUND_VCO, INNER_LEN };
+	int innerType = INNER_NONE;       // what the user selected (saved)
+	int builtType = INNER_NONE;       // what is currently built in the engine
+	json_t* innerStateJ = nullptr;    // saved inner module state, applied on build
+	std::atomic<bool> ready{false};   // inner modules + cables exist; safe for process()
+	int64_t bridgeId = -1, innerId = -1;
+	std::vector<int64_t> cableIds;    // inner output -> bridge cables (always present)
+	int64_t inCableIds[MAX_IO];       // bridge -> inner input cables, only while the panel jack is patched
+	Module* bridge = nullptr;
+	Module* inner = nullptr;
+	std::vector<int> mappedParams;    // inner param index for knob k
+	int innerIns = 0, innerOuts = 0;
+	std::string innerInfo;            // human readable mapping, shown in the context menu
+
+	~Container() {
+		destroyInner();
+		if (innerStateJ)
+			json_decref(innerStateJ);
+	}
+
+	// Remove inner modules and cables from the engine (UI thread). Safe if the engine already dropped them.
+	void destroyInner() {
+		ready = false;
+		if (!APP || !APP->engine)
+			return;
+		for (int64_t& id : inCableIds) {
+			engine::Cable* c = id >= 0 ? APP->engine->getCable(id) : nullptr;
+			if (c) {
+				APP->engine->removeCable(c);
+				delete c;
+			}
+			id = -1;
+		}
+		for (int64_t id : cableIds) {
+			engine::Cable* c = APP->engine->getCable(id);
+			if (c) {
+				APP->engine->removeCable(c);
+				delete c;
+			}
+		}
+		cableIds.clear();
+		for (int64_t* idp : {&innerId, &bridgeId}) {
+			if (*idp >= 0) {
+				Module* m = APP->engine->getModule(*idp);
+				if (m) {
+					APP->engine->removeModule(m);
+					delete m;
+				}
+				*idp = -1;
+			}
+		}
+		bridge = inner = nullptr;
+		builtType = INNER_NONE;
+		mappedParams.clear();
+		innerIns = innerOuts = 0;
+		innerInfo.clear();
+	}
+
+	// Build the inner modules for innerType (UI thread, after this module is in the engine).
+	void buildInner() {
+		destroyInner();
+		if (innerType == INNER_NONE)
+			return;
+		Model* im = nullptr;
+		if (innerType == INNER_GAIN)
+			im = modelInnerGain;
+		else if (innerType == INNER_FUND_VCO) {
+			plugin::Plugin* fp = plugin::getPlugin("Fundamental");
+			im = fp ? fp->getModel("VCO") : nullptr;
+		}
+		if (!im) {
+			WARN("Container %lld: inner model not available (is Fundamental installed?)", (long long) id);
+			innerInfo = "Inner module not available";
+			builtType = innerType;
+			return;
+		}
+		Module* b = modelBridge->createModule();
+		Module* m = im->createModule();
+		if (innerStateJ)
+			m->fromJson(innerStateJ);
+		APP->engine->addModule(b);
+		APP->engine->addModule(m);
+		bridgeId = b->id;
+		innerId = m->id;
+
+		innerIns = std::min((int) m->inputs.size(), std::min(MAX_IO, BRIDGE_PORTS));
+		innerOuts = std::min((int) m->outputs.size(), std::min(MAX_IO, BRIDGE_PORTS));
+		innerInfo = im->plugin->slug + " / " + im->slug + "\n";
+		for (int i = 0; i < innerIns; i++)
+			innerInfo += string::f("In %d -> %s\n", i + 1, m->inputInfos[i] ? m->inputInfos[i]->name.c_str() : "?");
+		for (int j = 0; j < innerOuts; j++) {
+			engine::Cable* c = new engine::Cable;
+			c->outputModule = m; c->outputId = j;
+			c->inputModule = b; c->inputId = j;
+			APP->engine->addCable(c);
+			cableIds.push_back(c->id);
+			innerInfo += string::f("Out %d <- %s\n", j + 1, m->outputInfos[j] ? m->outputInfos[j]->name.c_str() : "?");
+		}
+		mappedParams.clear();
+		for (int p = 0; p < (int) m->params.size() && (int) mappedParams.size() < MAX_KNOBS; p++) {
+			ParamQuantity* pq = m->paramQuantities[p];
+			if (!pq || pq->snapEnabled)
+				continue;
+			innerInfo += string::f("Knob %d -> %s\n", (int) mappedParams.size() + 1, pq->name.c_str());
+			mappedParams.push_back(p);
+		}
+		bridge = b;
+		inner = m;
+		builtType = innerType;
+		ready = true;
+		syncInputCables();
+		INFO("Container %lld: built inner %s (%d in, %d out, %d knobs); engine modules = %d",
+			(long long) id, im->slug.c_str(), innerIns, innerOuts, (int) mappedParams.size(),
+			(int) APP->engine->getNumModules());
+	}
+
+	// Wire a bridge->inner cable only while the matching panel input jack has a cable, so inner modules
+	// see unpatched inputs as unpatched (normalling, "isConnected" checks). UI thread.
+	void syncInputCables() {
+		if (!ready)
+			return;
+		for (int i = 0; i < innerIns; i++) {
+			bool want = i < numIn && inputs[IN + i].isConnected();
+			bool have = inCableIds[i] >= 0;
+			if (want && !have) {
+				engine::Cable* c = new engine::Cable;
+				c->outputModule = bridge; c->outputId = i;
+				c->inputModule = inner; c->inputId = i;
+				APP->engine->addCable(c);
+				inCableIds[i] = c->id;
+			}
+			else if (!want && have) {
+				engine::Cable* c = APP->engine->getCable(inCableIds[i]);
+				if (c) {
+					APP->engine->removeCable(c);
+					delete c;
+				}
+				inCableIds[i] = -1;
+			}
+		}
+	}
+
 	Container() {
+		for (int64_t& id : inCableIds)
+			id = -1;
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 		for (int i = 0; i < MAX_IO; i++) {
 			inLabels[i] = string::f("IN%d", i + 1);
@@ -55,7 +201,11 @@ struct Container : Module {
 
 	// Bipolar knobs go -1..+1 with the detent (default) at centre;
 	// unipolar knobs go 0..1 with the detent fully counter-clockwise.
-	void setKnobBipolar(int i, bool bipolar) {
+	void setKnobBipolar(int i, bool bipolar, bool keepPosition = false) {
+		float v = params[KNOB + i].getValue();
+		if (keepPosition && bipolar != knobBipolar[i])
+			v = bipolar ? (2.f * v - 1.f) : (0.5f * (v + 1.f));  // same visual position in the new range
+		params[KNOB + i].setValue(v);
 		knobBipolar[i] = bipolar;
 		ParamQuantity* pq = paramQuantities[KNOB + i];
 		pq->minValue = bipolar ? -1.f : 0.f;
@@ -76,6 +226,40 @@ struct Container : Module {
 	void autoWiden() { widthHP = std::max(widthHP, minHP()); }
 
 	void process(const ProcessArgs& args) override {
+		if (ready) {
+			// Panel inputs -> bridge outputs -> (engine cables) -> inner inputs
+			for (int i = 0; i < innerIns; i++) {
+				if (i < numIn) {
+					int ch = inputs[IN + i].getChannels();
+					bridge->outputs[i].setChannels(ch);
+					for (int c = 0; c < ch; c++)
+						bridge->outputs[i].setVoltage(inputs[IN + i].getVoltage(c), c);
+				}
+				else {
+					bridge->outputs[i].setChannels(0);
+				}
+			}
+			// Knobs -> inner params, scaled to each inner param's own range
+			for (int k = 0; k < numKnobs && k < (int) mappedParams.size(); k++) {
+				ParamQuantity* pq = inner->paramQuantities[mappedParams[k]];
+				float v = params[KNOB + k].getValue();
+				float t = knobBipolar[k] ? (v + 1.f) * 0.5f : v;
+				inner->params[mappedParams[k]].setValue(pq->getMinValue() + t * (pq->getMaxValue() - pq->getMinValue()));
+			}
+			// inner outputs -> (engine cables) -> bridge inputs -> panel outputs
+			for (int i = 0; i < MAX_IO; i++) {
+				if (i >= numOut || i >= innerOuts) {
+					outputs[OUT + i].setChannels(0);
+					continue;
+				}
+				int ch = bridge->inputs[i].getChannels();
+				outputs[OUT + i].setChannels(ch);
+				for (int c = 0; c < ch; c++)
+					outputs[OUT + i].setVoltage(bridge->inputs[i].getVoltage(c), c);
+			}
+			return;
+		}
+		// No inner module: plain passthrough.
 		for (int i = 0; i < MAX_IO; i++) {
 			if (i >= numOut) {
 				outputs[OUT + i].setChannels(0);
@@ -95,6 +279,11 @@ struct Container : Module {
 		json_object_set_new(rootJ, "numOut", json_integer(numOut));
 		json_object_set_new(rootJ, "numKnobs", json_integer(numKnobs));
 		json_object_set_new(rootJ, "patchName", json_string(patchName.c_str()));
+		json_object_set_new(rootJ, "innerType", json_integer(innerType));
+		if (ready && inner)
+			json_object_set_new(rootJ, "innerState", inner->toJson());
+		else if (innerStateJ)
+			json_object_set_new(rootJ, "innerState", json_incref(innerStateJ));
 		json_t* inJ = json_array();
 		json_t* outJ = json_array();
 		for (int i = 0; i < MAX_IO; i++) {
@@ -124,6 +313,13 @@ struct Container : Module {
 			numKnobs = clamp((int) json_integer_value(j), 0, MAX_KNOBS);
 		if ((j = json_object_get(rootJ, "patchName")) && json_is_string(j))
 			patchName = json_string_value(j);
+		if ((j = json_object_get(rootJ, "innerType")))
+			innerType = clamp((int) json_integer_value(j), 0, (int) INNER_LEN - 1);
+		if ((j = json_object_get(rootJ, "innerState"))) {
+			if (innerStateJ)
+				json_decref(innerStateJ);
+			innerStateJ = json_incref(j);
+		}
 		json_t* a = json_object_get(rootJ, "inLabels");
 		json_t* b = json_object_get(rootJ, "outLabels");
 		for (int i = 0; i < MAX_IO; i++) {
@@ -200,25 +396,105 @@ struct PatchNameField : app::LedDisplayTextField {
 		textOffset = Vec(4.f, 2.f);
 	}
 
-	// When not editing, show the name black and centred; while editing use the normal text field.
+	static std::vector<std::string> splitLines(const std::string& t) {
+		std::vector<std::string> out;
+		size_t start = 0;
+		while (true) {
+			size_t nl = t.find('\n', start);
+			if (nl == std::string::npos) {
+				out.push_back(t.substr(start));
+				break;
+			}
+			out.push_back(t.substr(start, nl - start));
+			start = nl + 1;
+		}
+		return out;
+	}
+
+	std::shared_ptr<Font> getFont() {
+		return APP->window->loadFont(asset::system("res/fonts/ShareTechMono-Regular.ttf"));
+	}
+
+	// Width of the first `n` characters of `line` at the name font size.
+	float prefixWidth(NVGcontext* vg, const std::string& line, int n) {
+		std::string sub = line.substr(0, n);
+		return nvgTextBounds(vg, 0.f, 0.f, sub.c_str(), NULL, NULL);
+	}
+
+	float lineX0(NVGcontext* vg, const std::string& line) {
+		return box.size.x / 2.f - prefixWidth(vg, line, (int) line.size()) / 2.f;
+	}
+
+	// Text is always drawn centred, in editing mode too; caret and selection are drawn here.
 	void drawLayer(const DrawArgs& args, int layer) override {
 		if (layer != 1)
 			return;
-		if (APP->event->selectedWidget == this) {
-			LedDisplayTextField::drawLayer(args, layer);
-			return;
-		}
-		std::shared_ptr<Font> font = APP->window->loadFont(asset::system(fontPath.empty() ? "res/fonts/ShareTechMono-Regular.ttf" : fontPath));
+		std::shared_ptr<Font> font = getFont();
 		if (!font)
 			return;
-		nvgFontFaceId(args.vg, font->handle);
-		nvgFontSize(args.vg, 12.f);
-		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		nvgFillColor(args.vg, nvgRGB(0, 0, 0));
-		std::vector<std::string> lines = string::split(text, "\n");
+		NVGcontext* vg = args.vg;
+		nvgFontFaceId(vg, font->handle);
+		nvgFontSize(vg, 12.f);
+		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+		std::vector<std::string> lines = splitLines(text);
 		float lh = box.size.y / NAME_LINES;
-		for (size_t i = 0; i < lines.size() && i < (size_t) NAME_LINES; i++)
-			nvgText(args.vg, box.size.x / 2.f, lh * (i + 0.5f), lines[i].c_str(), NULL);
+		bool editing = APP->event->selectedWidget == this;
+		int lineStart = 0;
+		int selA = std::min(cursor, selection), selB = std::max(cursor, selection);
+		for (size_t i = 0; i < lines.size() && i < (size_t) NAME_LINES; i++) {
+			const std::string& l = lines[i];
+			float x0 = lineX0(vg, l);
+			float y = lh * (i + 0.5f);
+			if (editing && selA != selB) {
+				int a = clamp(selA - lineStart, 0, (int) l.size());
+				int b = clamp(selB - lineStart, 0, (int) l.size());
+				if (b > a) {
+					nvgBeginPath(vg);
+					nvgRect(vg, x0 + prefixWidth(vg, l, a), y - 7.f, prefixWidth(vg, l, b) - prefixWidth(vg, l, a), 14.f);
+					nvgFillColor(vg, nvgRGBA(0x30, 0x60, 0xd0, 0x70));
+					nvgFill(vg);
+				}
+			}
+			nvgFillColor(vg, nvgRGB(0, 0, 0));
+			nvgText(vg, x0, y, l.c_str(), NULL);
+			if (editing && selA == selB && cursor >= lineStart && cursor <= lineStart + (int) l.size()) {
+				float cx = x0 + prefixWidth(vg, l, cursor - lineStart);
+				nvgBeginPath(vg);
+				nvgRect(vg, cx, y - 7.f, 1.f, 14.f);
+				nvgFillColor(vg, nvgRGB(0, 0, 0));
+				nvgFill(vg);
+			}
+			lineStart += (int) l.size() + 1;
+		}
+	}
+
+	// Map a mouse position to a text index, accounting for centring.
+	int getTextPosition(math::Vec mousePos) override {
+		std::shared_ptr<Font> font = getFont();
+		std::vector<std::string> lines = splitLines(text);
+		int lineCount = std::min((int) lines.size(), NAME_LINES);
+		float lh = box.size.y / NAME_LINES;
+		int row = clamp((int) (mousePos.y / lh), 0, lineCount - 1);
+		int start = 0;
+		for (int i = 0; i < row; i++)
+			start += (int) lines[i].size() + 1;
+		const std::string& l = lines[row];
+		if (!font)
+			return start;
+		NVGcontext* vg = APP->window->vg;
+		nvgFontFaceId(vg, font->handle);
+		nvgFontSize(vg, 12.f);
+		float x0 = lineX0(vg, l);
+		int best = 0;
+		float bestD = 1e9f;
+		for (int n = 0; n <= (int) l.size(); n++) {
+			float d = std::fabs(mousePos.x - (x0 + prefixWidth(vg, l, n)));
+			if (d < bestD) {
+				bestD = d;
+				best = n;
+			}
+		}
+		return start + best;
 	}
 
 	void step() override {
@@ -248,6 +524,48 @@ struct PatchNameField : app::LedDisplayTextField {
 	}
 };
 
+// Knob with right-click label + polarity editing.
+struct ContainerKnob : RoundSmallBlackKnob {
+	Container* c = nullptr;
+	int k = 0;
+	int lastBipolar = -1;
+
+	// The cached knob image only redraws when the value changes; redraw when the range changes too.
+	void step() override {
+		if (c) {
+			int b = c->knobBipolar[k] ? 1 : 0;
+			if (b != lastBipolar) {
+				lastBipolar = b;
+				fb->setDirty();
+			}
+		}
+		RoundSmallBlackKnob::step();
+	}
+
+	void appendContextMenu(Menu* menu) override {
+		if (!c)
+			return;
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("Label"));
+		menu->addChild(new LabelField(&c->knobLabels[k]));
+		menu->addChild(createCheckMenuItem("Bipolar (centre detent, -1..+1)", "",
+			[=]() { return c->knobBipolar[k]; },
+			[=]() { c->setKnobBipolar(k, !c->knobBipolar[k], true); }));
+	}
+};
+
+// Jack with right-click label editing.
+struct ContainerPort : PJ301MPort {
+	std::string* label = nullptr;
+	void appendContextMenu(Menu* menu) override {
+		if (!label)
+			return;
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("Label"));
+		menu->addChild(new LabelField(label));
+	}
+};
+
 struct ContainerWidget : ModuleWidget {
 	PortWidget* ins[MAX_IO];
 	PortWidget* outs[MAX_IO];
@@ -260,13 +578,22 @@ struct ContainerWidget : ModuleWidget {
 		setModule(module);
 		box.size = Vec(11.f * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
 		for (int i = 0; i < MAX_IO; i++) {
-			ins[i] = createInputCentered<PJ301MPort>(Vec(), module, Container::IN + i);
-			outs[i] = createOutputCentered<PJ301MPort>(Vec(), module, Container::OUT + i);
+			ContainerPort* ip = createInputCentered<ContainerPort>(Vec(), module, Container::IN + i);
+			ContainerPort* op = createOutputCentered<ContainerPort>(Vec(), module, Container::OUT + i);
+			if (module) {
+				ip->label = &module->inLabels[i];
+				op->label = &module->outLabels[i];
+			}
+			ins[i] = ip;
+			outs[i] = op;
 			addInput(ins[i]);
 			addOutput(outs[i]);
 		}
 		for (int i = 0; i < MAX_KNOBS; i++) {
-			knobs[i] = createParamCentered<RoundSmallBlackKnob>(Vec(), module, Container::KNOB + i);
+			ContainerKnob* kn = createParamCentered<ContainerKnob>(Vec(), module, Container::KNOB + i);
+			kn->c = module;
+			kn->k = i;
+			knobs[i] = kn;
 			addParam(knobs[i]);
 		}
 		nameField = new PatchNameField;
@@ -316,7 +643,7 @@ struct ContainerWidget : ModuleWidget {
 		int cols = std::min(n, KNOB_COLS);
 		int row = i / KNOB_COLS, col = i % KNOB_COLS;
 		int inRow = std::min(KNOB_COLS, n - row * KNOB_COLS);
-		float slot = col + (cols - inRow) / 2.f;
+		float slot = col + (cols - inRow) / 2;  // integer offset: always on a grid column
 		float x = slotX(0, 1);  // placeholder to keep EDGE_PAD in one place
 		(void) x;
 		float usable = box.size.x - 2.f * EDGE_PAD;
@@ -352,6 +679,10 @@ struct ContainerWidget : ModuleWidget {
 
 	void step() override {
 		Container* m = mod();
+		if (m && m->id >= 0 && m->builtType != m->innerType)
+			m->buildInner();
+		if (m)
+			m->syncInputCables();
 		float targetW = (m ? m->widthHP : 11.f) * RACK_GRID_WIDTH;
 		int sig = numIn() * 10000 + numOut() * 100 + numKnobs();
 		if (m && m->widthHP < m->minHP())
@@ -404,7 +735,22 @@ struct ContainerWidget : ModuleWidget {
 
 		for (int i = 0; i < nK; i++) {
 			Vec p = knobPos(i, true);
-			drawLabel(vg, m ? m->knobLabels[i] : string::f("K%d", i + 1), p.x, p.y, nvgRGB(0, 0, 0), 10.f);
+			drawLabel(vg, m ? m->knobLabels[i] : string::f("K%d", i + 1), p.x, p.y, nvgRGB(0, 0, 0), 9.f);
+			// Travel arc + detent dot: dot at the start of travel (unipolar) or top centre (bipolar).
+			Vec kc = knobs[i]->box.pos.plus(knobs[i]->box.size.div(2.f));
+			float r = knobs[i]->box.size.x / 2.f + 3.f;
+			float minA = -0.83f * M_PI, maxA = 0.83f * M_PI;
+			bool bip = m && m->knobBipolar[i];
+			nvgBeginPath(vg);
+			nvgArc(vg, kc.x, kc.y, r, minA - M_PI / 2.f, maxA - M_PI / 2.f, NVG_CW);
+			nvgStrokeColor(vg, nvgRGB(0, 0, 0));
+			nvgStrokeWidth(vg, 1.f);
+			nvgStroke(vg);
+			float da = (bip ? 0.f : minA) - M_PI / 2.f;
+			nvgBeginPath(vg);
+			nvgCircle(vg, kc.x + r * std::cos(da), kc.y + r * std::sin(da), 2.2f);
+			nvgFillColor(vg, nvgRGB(0, 0, 0));
+			nvgFill(vg);
 		}
 		ModuleWidget::draw(args);
 	}
@@ -432,6 +778,22 @@ struct ContainerWidget : ModuleWidget {
 				sub->addChild(createCheckMenuItem(string::f("%d", n), "",
 					[=]() { return m->numKnobs == n; },
 					[=]() { m->numKnobs = n; m->autoWiden(); }));
+		}));
+		static const char* innerNames[] = {"None (passthrough)", "Test gain (built-in)", "Fundamental VCO (experimental)"};
+		menu->addChild(createSubmenuItem("Inner module", innerNames[m->innerType], [=](Menu* sub) {
+			for (int t = 0; t < Container::INNER_LEN; t++)
+				sub->addChild(createCheckMenuItem(innerNames[t], "",
+					[=]() { return m->innerType == t; },
+					[=]() {
+						if (m->innerStateJ) { json_decref(m->innerStateJ); m->innerStateJ = nullptr; }
+						m->innerType = t;
+					}));
+			if (!m->innerInfo.empty()) {
+				sub->addChild(new MenuSeparator);
+				for (const std::string& line : string::split(m->innerInfo, "\n"))
+					if (!line.empty())
+						sub->addChild(createMenuLabel(line));
+			}
 		}));
 		menu->addChild(createSubmenuItem("Input labels", "", [=](Menu* sub) {
 			for (int i = 0; i < m->numIn; i++) {
