@@ -13,13 +13,13 @@ static const float MIN_HP_ABS = 6.f;
 static const float MAX_HP = 40.f;
 static const float CELL_MIN_PX = 32.f;  // minimum horizontal room per jack/knob (auto-width)
 static const float EDGE_PAD = 14.f;     // extra padding left/right of the outermost jacks and knobs
-static const float NAME_Y = 8.f;
-static const float NAME_H = 34.f;
-static const float IN_ROW_Y = 300.f;    // input jack row (below the knobs, above the outputs)
-static const float KNOB_LABEL_Y0 = 54.f;
-static const float KNOB_Y0 = 74.f;
-static const float KNOB_PITCH = 36.f;
-static const float OUT_ROW_Y = 350.f;   // output jack row (bottom)
+static const float NAME_Y = 6.f;
+static const float NAME_H = 30.f;
+static const float IN_ROW_Y = 314.f;    // input jack row (below the knobs, above the outputs)
+static const float KNOB_LABEL_Y0 = 42.f;
+static const float KNOB_Y0 = 64.f;
+static const float KNOB_PITCH = 42.f;
+static const float OUT_ROW_Y = 360.f;   // output jack row (bottom)
 static const float LABEL_H = 14.f;
 static const float JACK_R = 13.f;
 
@@ -201,7 +201,11 @@ struct Container : Module {
 
 	// Bipolar knobs go -1..+1 with the detent (default) at centre;
 	// unipolar knobs go 0..1 with the detent fully counter-clockwise.
-	void setKnobBipolar(int i, bool bipolar) {
+	void setKnobBipolar(int i, bool bipolar, bool keepPosition = false) {
+		float v = params[KNOB + i].getValue();
+		if (keepPosition && bipolar != knobBipolar[i])
+			v = bipolar ? (2.f * v - 1.f) : (0.5f * (v + 1.f));  // same visual position in the new range
+		params[KNOB + i].setValue(v);
 		knobBipolar[i] = bipolar;
 		ParamQuantity* pq = paramQuantities[KNOB + i];
 		pq->minValue = bipolar ? -1.f : 0.f;
@@ -524,6 +528,20 @@ struct PatchNameField : app::LedDisplayTextField {
 struct ContainerKnob : RoundSmallBlackKnob {
 	Container* c = nullptr;
 	int k = 0;
+	int lastBipolar = -1;
+
+	// The cached knob image only redraws when the value changes; redraw when the range changes too.
+	void step() override {
+		if (c) {
+			int b = c->knobBipolar[k] ? 1 : 0;
+			if (b != lastBipolar) {
+				lastBipolar = b;
+				fb->setDirty();
+			}
+		}
+		RoundSmallBlackKnob::step();
+	}
+
 	void appendContextMenu(Menu* menu) override {
 		if (!c)
 			return;
@@ -532,7 +550,7 @@ struct ContainerKnob : RoundSmallBlackKnob {
 		menu->addChild(new LabelField(&c->knobLabels[k]));
 		menu->addChild(createCheckMenuItem("Bipolar (centre detent, -1..+1)", "",
 			[=]() { return c->knobBipolar[k]; },
-			[=]() { c->setKnobBipolar(k, !c->knobBipolar[k]); }));
+			[=]() { c->setKnobBipolar(k, !c->knobBipolar[k], true); }));
 	}
 };
 
@@ -717,7 +735,7 @@ struct ContainerWidget : ModuleWidget {
 
 		for (int i = 0; i < nK; i++) {
 			Vec p = knobPos(i, true);
-			drawLabel(vg, m ? m->knobLabels[i] : string::f("K%d", i + 1), p.x, p.y, nvgRGB(0, 0, 0), 10.f);
+			drawLabel(vg, m ? m->knobLabels[i] : string::f("K%d", i + 1), p.x, p.y, nvgRGB(0, 0, 0), 9.f);
 			// Travel arc + detent dot: dot at the start of travel (unipolar) or top centre (bipolar).
 			Vec kc = knobs[i]->box.pos.plus(knobs[i]->box.size.div(2.f));
 			float r = knobs[i]->box.size.x / 2.f + 3.f;
